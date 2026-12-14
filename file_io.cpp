@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <fcntl.h>
+#include <unistd.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -770,30 +771,44 @@ int FileSave(const char *name, void *pBuffer, int size)
 {
 	make_fullpath(name);
 
-	int fd = open(full_path, O_WRONLY | O_CREAT | O_TRUNC | O_SYNC, S_IRWXU | S_IRWXG | S_IRWXO);
+	// write a temp file and rename it over the target, so a power cut never leaves a truncated file
+	char tmp_path[sizeof(full_path) + 4];
+	snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", full_path);
+
+	int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_SYNC, S_IRWXU | S_IRWXG | S_IRWXO);
 	if (fd < 0)
 	{
-		printf("FileSave error: cannot open %s (%s).\n", full_path, strerror(errno));
+		printf("FileSave error: cannot open %s (%s).\n", tmp_path, strerror(errno));
 		return 0;
 	}
 
 	int ret = write(fd, pBuffer, size);
 	if (ret < 0)
 	{
-		printf("FileSave error: write to %s failed (%s).\n", full_path, strerror(errno));
+		printf("FileSave error: write to %s failed (%s).\n", tmp_path, strerror(errno));
 		close(fd);
+		unlink(tmp_path);
 		return 0;
 	}
 	if (ret != size)
 	{
-		printf("FileSave error: short write to %s, wrote %d of %d bytes.\n", full_path, ret, size);
+		printf("FileSave error: short write to %s, wrote %d of %d bytes.\n", tmp_path, ret, size);
 		close(fd);
+		unlink(tmp_path);
 		return 0;
 	}
 
 	if (close(fd))
 	{
-		printf("FileSave error: close %s failed (%s).\n", full_path, strerror(errno));
+		printf("FileSave error: close %s failed (%s).\n", tmp_path, strerror(errno));
+		unlink(tmp_path);
+		return 0;
+	}
+
+	if (rename(tmp_path, full_path))
+	{
+		printf("FileSave error: rename to %s failed (%s).\n", full_path, strerror(errno));
+		unlink(tmp_path);
 		return 0;
 	}
 
@@ -903,7 +918,11 @@ int FileCanWrite(const char *name)
 	}
 
 	//printf("FileCanWrite: mode=%04o.\n", st.st_mode);
-	return ((st.st_mode & S_IWUSR) != 0);
+	if (!(st.st_mode & S_IWUSR)) return 0;
+
+	// The mode bits don't reflect a read-only mount (e.g. a FAT card mounted ro):
+	// opening such a file O_RDWR then fails with EROFS.
+	return access(full_path, W_OK) == 0;
 }
 
 void create_path(const char *base_dir, const char* sub_dir)
@@ -1180,7 +1199,7 @@ void setStorage(int dev)
 {
 	device = 0;
 	FileSave(CONFIG_DIR"/device.bin", &dev, sizeof(int));
-	fpga_load_rbf("menu.rbf");
+	fpga_load_rbf(0);
 }
 
 static int orig_device = 0;
@@ -2148,6 +2167,7 @@ bool FileOpenTextReader( fileTextReader *reader, const char *filename )
 				reader->pos = reader->buffer;
 				return true;
 			}
+			free(buf);
 		}
 	}
 	return false;
